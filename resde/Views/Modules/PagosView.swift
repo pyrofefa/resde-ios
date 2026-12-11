@@ -14,6 +14,7 @@ struct PagosView: View {
     @State private var showYearPicker = false
     @State private var pagos: [Pago] = []
     @State private var selectedPago: Pago?
+    @State private var showRegistrarPago = false
 
     var body: some View {
         ZStack {
@@ -112,6 +113,22 @@ struct PagosView: View {
             }
             .background(Color.appBackground)
             .navigationBarBackButtonHidden()
+            .safeAreaInset(edge: .bottom) {
+                // Solo con el permiso `pago.create`.
+                if authService.tienePermiso("pago.create") {
+                    Button(action: { showRegistrarPago = true }) {
+                        Text("Registrar Pago")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 50)
+                            .background(Color.blue)
+                            .cornerRadius(12)
+                    }
+                    .padding(16)
+                    .background(Color.cardBackground)
+                }
+            }
 
             if showYearPicker {
                 YearPickerOverlay(
@@ -127,6 +144,13 @@ struct PagosView: View {
         }
         .onAppear {
             loadPagosData()
+        }
+        .fullScreenCover(isPresented: $showRegistrarPago) {
+            RegistrarPagoView(
+                ubicacionId: authService.ubicacionActualId ?? -1,
+                onRegistrado: { loadPagosData() }
+            )
+            .environmentObject(authService)
         }
         .sheet(item: $selectedPago) { pago in
             ComprobantePagoSheet(pago: pago)
