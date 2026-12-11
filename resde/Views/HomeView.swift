@@ -89,6 +89,9 @@ struct HomeView: View {
                 // Si la pestaña activa desaparece tras /v1/me, se regresa a Inicio.
                 if !visibles.contains(categoriaActiva) { categoriaActiva = .inicio }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .abrirPlumaAtajo)) { _ in
+                procesarAtajoPluma()
+            }
             .onReceive(NotificationCenter.default.publisher(for: .abrirNotificacion)) { _ in
                 procesarNotificacionPendiente()
             }
@@ -96,6 +99,7 @@ struct HomeView: View {
                 // Arranque en frío desde una notificación: primero se enruta (puede cambiar
                 // la ubicación) y después se hace la carga inicial.
                 procesarNotificacionPendiente()
+                procesarAtajoPluma()
                 Task { await authService.refrescarAvisosNoLeidos() }
                 if !cargaInicialHecha, let ubicacionId = authService.ubicacionActualKey {
                     cargaInicialHecha = true
@@ -212,6 +216,19 @@ struct HomeView: View {
             return
         }
         path = [destino.modulo]
+    }
+
+    /// Quick Action tocado: abre la pluma de la ubicación elegida (o la activa) y muestra el resultado.
+    private func procesarAtajoPluma() {
+        guard AccesosDirectos.hayPendiente else { return }
+        let ubicacionId = AccesosDirectos.ubicacionPendiente
+        AccesosDirectos.hayPendiente = false
+        AccesosDirectos.ubicacionPendiente = nil
+        guard authService.isAuthenticated else { return }
+        Task {
+            let resultado = await AbrirPlumaService.abrir(ubicacionId: ubicacionId)
+            mostrarAperturaToast(resultado.mensaje)
+        }
     }
 
     /// Si el módulo abierto (o alguno de la pila) perdió su permiso, vuelve al Home.

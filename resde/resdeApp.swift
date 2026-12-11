@@ -17,6 +17,21 @@ struct resdeApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var validacionPeriodicaTask: Task<Void, Never>?
 
+    /// Cambia cuando hay que reconstruir los Quick Actions: sesión, permiso, ubicación activa o ubicaciones.
+    private var firmaAccesosDirectos: String {
+        let ubicaciones = (authService.user?.ubicaciones ?? [:]).sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }.joined(separator: ",")
+        return "\(authService.isAuthenticated)|\(authService.tienePermiso("acceso.open"))|\(authService.ubicacionActualKey ?? "")|\(ubicaciones)"
+    }
+
+    private func sincronizarAccesosDirectos() {
+        AccesosDirectos.sincronizar(
+            autenticado: authService.isAuthenticated,
+            usuario: authService.user,
+            ubicacionActivaId: authService.ubicacionActualKey
+        )
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {
@@ -40,6 +55,7 @@ struct resdeApp: App {
                     Task { await PushNotificationManager.shared.sincronizar(forzar: false) }
                 }
             }
+            .onChange(of: firmaAccesosDirectos) { _, _ in sincronizarAccesosDirectos() }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active && authService.isAuthenticated {
                     Task {

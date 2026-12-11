@@ -245,6 +245,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    /// Registra el delegado de escena que recibe los Quick Actions del ícono.
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let configuracion = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        configuracion.delegateClass = SceneDelegate.self
+        return configuracion
+    }
+
     func application(
         _ application: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
