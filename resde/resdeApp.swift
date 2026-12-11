@@ -35,13 +35,9 @@ struct resdeApp: App {
             .onAppear {
                 PushNotificationManager.shared.configurar(authService)
                 authService.loadTokenFromKeychain()
-            }
-            .onChange(of: authService.isAuthenticated) { _, autenticado in
-                if autenticado {
-                    Task {
-                        await PushNotificationManager.shared.solicitarPermisoYRegistrar()
-                        await PushNotificationManager.shared.enviarTokenAlServidor()
-                    }
+                // Sesión restaurada: registra el token solo si el residencial tiene push habilitado.
+                if authService.isAuthenticated && authService.pushHabilitado {
+                    Task { await PushNotificationManager.shared.sincronizar(forzar: false) }
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in
@@ -57,11 +53,19 @@ struct resdeApp: App {
             }
             .onReceive(NotificationCenter.default.publisher(for: .tokenInvalido)) { notification in
                 let mensaje = notification.userInfo?["mensaje"] as? String
+                let revocado = notification.userInfo?["revocado"] as? Bool ?? false
                 validacionPeriodicaTask?.cancel()
                 validacionPeriodicaTask = nil
-                authService.logout()
-                if let mensaje = mensaje {
-                    authService.errorMessage = mensaje
+                Task { @MainActor in
+                    // Acceso revocado por el backend: baja el token push antes de limpiar la sesión.
+                    if revocado {
+                        await authService.cerrarSesion()
+                    } else {
+                        authService.logout()
+                    }
+                    if let mensaje = mensaje {
+                        authService.errorMessage = mensaje
+                    }
                 }
             }
         }

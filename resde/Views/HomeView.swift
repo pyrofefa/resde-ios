@@ -46,7 +46,7 @@ struct HomeView: View {
                         onCancel: { showConfirmarLogout = false },
                         onConfirm: {
                             showConfirmarLogout = false
-                            authService.logout()
+                            Task { await authService.cerrarSesion() }
                         }
                     )
                 }

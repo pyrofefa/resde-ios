@@ -37,6 +37,9 @@ class AuthService: ObservableObject {
         user?.permissions.contains(permiso) ?? false
     }
 
+    /// Push habilitado para el residencial (`push_habilitado` de login y /v1/me).
+    var pushHabilitado: Bool { user?.pushHabilitado ?? false }
+
     var puedeAbrirPluma: Bool { tienePermiso("acceso.open") }
     var puedeGenerarCodigo: Bool { tienePermiso("acceso.create") }
     var puedeVerResumen: Bool { tienePermiso("reporte.resumen") }
@@ -145,6 +148,15 @@ class AuthService: ObservableObject {
                     UserDefaults.standard.set(try? JSONEncoder().encode(authResponse.data), forKey: "currentUser")
                 }
 
+                // Push: solo si el residencial lo habilita. Task independiente: no se cancela al salir del Login.
+                Task { @MainActor in
+                    if authResponse.data.pushHabilitado {
+                        await PushNotificationManager.shared.sincronizar(forzar: true)
+                    } else {
+                        PushNotificationManager.shared.olvidarTokenRegistrado()
+                    }
+                }
+
             default:
                 // `msj` o `message` del servidor; sin texto: "Credenciales incorrectas." (o error de servidor en 5xx).
                 let mensaje = mensajeDelServidor(data)
@@ -172,7 +184,16 @@ class AuthService: ObservableObject {
         }
     }
 
+    /// Cierre de sesión manual o forzado por el backend: primero da de baja el token push
+    /// (necesita el Bearer, con timeout corto) y después limpia la sesión.
+    @MainActor
+    func cerrarSesion() async {
+        await PushNotificationManager.shared.desactivarToken()
+        logout()
+    }
+
     func logout() {
+        UserDefaults.standard.removeObject(forKey: PushNotificationManager.fcmTokenRegistradoKey)
         isAuthenticated = false
         user = nil
         token = nil
@@ -318,7 +339,10 @@ class AuthService: ObservableObject {
             if statusCode == 403 || decoded?.success == false {
                 let mensaje = mensajeDelServidor(data) ?? "La residencial no tiene permiso de uso de la app."
                 await MainActor.run {
-                    NotificationCenter.default.post(name: .tokenInvalido, object: nil, userInfo: ["mensaje": mensaje])
+                    NotificationCenter.default.post(
+                        name: .tokenInvalido, object: nil,
+                        userInfo: ["mensaje": mensaje, "revocado": true]
+                    )
                 }
                 return
             }
@@ -331,11 +355,25 @@ class AuthService: ObservableObject {
             // Se conserva solo por compatibilidad JSON; no se usa para decidir permisos.
             let nuevoSuperAdmin = userData.is_super_admin ?? actual.is_super_admin
 
+            let nuevoPush = userData.push_habilitado ?? actual.pushHabilitado
+            let pushAnterior = actual.pushHabilitado
+
             let huboCambios = Set(nuevosPermissions) != Set(actual.permissions)
                 || Set(nuevosRoles) != Set(actual.roles)
                 || nuevasUbicaciones != actual.ubicaciones
 
-            guard huboCambios else { return }
+            // Cambio de `push_habilitado`: se sincroniza en silencio (sin hoja de permisos).
+            if nuevoPush != pushAnterior {
+                var conPush = actual
+                conPush.push_habilitado = nuevoPush
+                await MainActor.run {
+                    self.user = conPush
+                    UserDefaults.standard.set(try? JSONEncoder().encode(conPush), forKey: "currentUser")
+                }
+            }
+            await sincronizarPush(nuevo: nuevoPush, anterior: pushAnterior)
+
+            guard huboCambios, let actual = self.user else { return }
 
             let actualizado = AuthData(
                 id: userData.id,
@@ -347,7 +385,8 @@ class AuthService: ObservableObject {
                 is_super_admin: nuevoSuperAdmin,
                 ubicaciones: nuevasUbicaciones,
                 roles: nuevosRoles,
-                permissions: nuevosPermissions
+                permissions: nuevosPermissions,
+                push_habilitado: nuevoPush
             )
 
             await MainActor.run {
@@ -361,6 +400,16 @@ class AuthService: ObservableObject {
             }
         } catch {
             print("❌ Error validando sesión: \(error)")
+        }
+    }
+
+    /// Aplica a APNs/backend el estado de `push_habilitado` recibido en /v1/me.
+    private func sincronizarPush(nuevo: Bool, anterior: Bool) async {
+        if nuevo {
+            // false → true: pide permiso y fuerza el registro; si ya era true, solo registra si falta.
+            await PushNotificationManager.shared.sincronizar(forzar: !anterior)
+        } else if anterior || PushNotificationManager.shared.hayTokenRegistrado {
+            await PushNotificationManager.shared.desactivarToken()
         }
     }
 
@@ -391,6 +440,7 @@ struct MeResponseData: Codable {
     let ubicaciones: [String: String]?
     let roles: [String]?
     let permissions: [String]?
+    let push_habilitado: Bool?
 }
 
 struct MeResponse: Codable {
@@ -419,7 +469,10 @@ func checkTokenInvalido(_ response: URLResponse?, data: Data? = nil) {
         print("🔒 Acceso revocado (\(statusRevocado)) — cerrando sesión")
         let mensaje = mensajeDelServidor(data) ?? "No cuentas con permisos para acceder a la aplicación."
         DispatchQueue.main.async {
-            NotificationCenter.default.post(name: .tokenInvalido, object: nil, userInfo: ["mensaje": mensaje])
+            NotificationCenter.default.post(
+                name: .tokenInvalido, object: nil,
+                userInfo: ["mensaje": mensaje, "revocado": true]
+            )
         }
         return
     }
