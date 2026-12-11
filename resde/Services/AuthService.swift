@@ -31,11 +31,10 @@ class AuthService: ObservableObject {
 
     var ubicacionActualId: Int? { ubicacionActualKey.flatMap { Int($0) } }
 
-    // MARK: - Permisos (igual que Android: el súper admin pasa todo)
+    // MARK: - Permisos (estrictos: `is_super_admin` NO otorga bypass en la app móvil)
 
     func tienePermiso(_ permiso: String) -> Bool {
-        guard let user = user else { return false }
-        return user.is_super_admin == true || user.permissions.contains(permiso)
+        user?.permissions.contains(permiso) ?? false
     }
 
     var puedeAbrirPluma: Bool { tienePermiso("acceso.open") }
@@ -290,7 +289,10 @@ class AuthService: ObservableObject {
     /// Revalida la sesión contra /api/v1/me: cierra sesión si el servidor la rechaza
     /// (usuario desactivado, residencial sin permiso, token inválido), y sincroniza
     /// permisos/roles/ubicaciones si cambiaron desde el último login.
-    func validarSesionActiva() async {
+    ///
+    /// - Parameter silencioso: true en el pull-to-refresh; aplica los cambios pero no
+    ///   muestra la hoja "Actualización de Permisos".
+    func validarSesionActiva(silencioso: Bool = false) async {
         guard isAuthenticated, let token = token, let url = URL(string: "\(baseURL)/me") else { return }
 
         var request = URLRequest(url: url)
@@ -302,8 +304,19 @@ class AuthService: ObservableObject {
             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
             let decoded = try? JSONDecoder().decode(MeResponse.self, from: data)
 
-            if statusCode == 401 || statusCode == 403 {
-                let mensaje = decoded?.message ?? "Tu sesión ha finalizado."
+            // 401: sesión expirada o iniciada en otro dispositivo.
+            if statusCode == 401 {
+                let mensaje = mensajeDelServidor(data) ?? mensajeSesionExpirada
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .tokenInvalido, object: nil, userInfo: ["mensaje": mensaje])
+                }
+                return
+            }
+
+            // 403 (rol_no_permitido / sin_permiso / desactivado) o success == false:
+            // el backend revocó el acceso a la app.
+            if statusCode == 403 || decoded?.success == false {
+                let mensaje = mensajeDelServidor(data) ?? "La residencial no tiene permiso de uso de la app."
                 await MainActor.run {
                     NotificationCenter.default.post(name: .tokenInvalido, object: nil, userInfo: ["mensaje": mensaje])
                 }
@@ -315,10 +328,10 @@ class AuthService: ObservableObject {
             let nuevosPermissions = userData.permissions ?? actual.permissions
             let nuevosRoles = userData.roles ?? actual.roles
             let nuevasUbicaciones = userData.ubicaciones ?? actual.ubicaciones
+            // Se conserva solo por compatibilidad JSON; no se usa para decidir permisos.
             let nuevoSuperAdmin = userData.is_super_admin ?? actual.is_super_admin
 
             let huboCambios = Set(nuevosPermissions) != Set(actual.permissions)
-                || nuevoSuperAdmin != actual.is_super_admin
                 || Set(nuevosRoles) != Set(actual.roles)
                 || nuevasUbicaciones != actual.ubicaciones
 
@@ -340,7 +353,11 @@ class AuthService: ObservableObject {
             await MainActor.run {
                 self.user = actualizado
                 UserDefaults.standard.set(try? JSONEncoder().encode(actualizado), forKey: "currentUser")
-                NotificationCenter.default.post(name: .permisosActualizados, object: nil)
+                NotificationCenter.default.post(
+                    name: .permisosActualizados,
+                    object: nil,
+                    userInfo: ["mostrarAviso": !silencioso]
+                )
             }
         } catch {
             print("❌ Error validando sesión: \(error)")
@@ -395,15 +412,38 @@ func checkTokenInvalido(_ response: URLResponse?, data: Data? = nil) {
     let redirigioALogin = httpResponse.url?.path.contains("/login") == true
     let statusInvalido = httpResponse.statusCode == 401 || httpResponse.statusCode == 419
 
+    // 403 del middleware `app.mobile`: el backend revocó el acceso a la app
+    // (rol no permitido, sin permiso o usuario desactivado). Cierra sesión con su mensaje.
+    // Otros 403 (permiso de módulo o ubicación) NO cierran sesión: los muestra cada pantalla.
+    if httpResponse.statusCode == 403, let statusRevocado = statusDeSesionRevocada(data) {
+        print("🔒 Acceso revocado (\(statusRevocado)) — cerrando sesión")
+        let mensaje = mensajeDelServidor(data) ?? "No cuentas con permisos para acceder a la aplicación."
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .tokenInvalido, object: nil, userInfo: ["mensaje": mensaje])
+        }
+        return
+    }
+
     if statusInvalido || redirigioALogin {
         print("🔒 Token inválido/expirado (\(httpResponse.statusCode)\(redirigioALogin ? ", redirigido a /login" : "")) — cerrando sesión")
         // Mensaje del servidor (`message` o `msj`); si no hay, el texto oficial de sesión expirada.
         let mensaje = (statusInvalido ? mensajeDelServidor(data) : nil)
-            ?? "Su sesión ha expirado o fue iniciada en otro dispositivo."
+            ?? mensajeSesionExpirada
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .tokenInvalido, object: nil, userInfo: ["mensaje": mensaje])
         }
     }
+}
+
+let mensajeSesionExpirada = "Su sesión ha expirado o fue iniciada en otro dispositivo."
+
+/// `status` del cuerpo cuando el backend revoca el acceso a la app; nil si no es uno de ellos.
+func statusDeSesionRevocada(_ data: Data?) -> String? {
+    guard let data,
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let status = json["status"] as? String,
+          ["rol_no_permitido", "sin_permiso", "desactivado"].contains(status) else { return nil }
+    return status
 }
 
 /// Extrae `msj` o `message` de un cuerpo JSON de error (nil si no hay texto útil).

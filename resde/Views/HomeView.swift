@@ -15,7 +15,7 @@ struct HomeView: View {
     @State private var aperturaToastMensaje = ""
     @State private var showConfirmarLogout = false
     @State private var showPermisosActualizados = false
-    @State private var path = NavigationPath()
+    @State private var path: [String] = []
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -33,6 +33,8 @@ struct HomeView: View {
                         HomeContent(showUbicacionMenu: $showUbicacionMenu)
                     }
                     .refreshable {
+                        // Revalida sesión y permisos (GET v1/me) sin mostrar la hoja de permisos.
+                        await authService.validarSesionActiva(silencioso: true)
                         if let ubicacionId = authService.ubicacionActualKey {
                             await authService.loadCarouselDataInParallel(ubicacionId: ubicacionId)
                         }
@@ -105,8 +107,11 @@ struct HomeView: View {
             } message: { disponible in
                 Text("Hay una versión nueva (\(disponible.version)). Actualiza para tener las últimas mejoras y correcciones.")
             }
-            .onReceive(NotificationCenter.default.publisher(for: .permisosActualizados)) { _ in
-                showPermisosActualizados = true
+            .onReceive(NotificationCenter.default.publisher(for: .permisosActualizados)) { notification in
+                cerrarModulosSinPermiso()
+                if notification.userInfo?["mostrarAviso"] as? Bool ?? true {
+                    showPermisosActualizados = true
+                }
             }
             .sheet(isPresented: $showPermisosActualizados, onDismiss: {
                 if let ubicacionId = authService.ubicacionActualKey {
@@ -135,8 +140,18 @@ struct HomeView: View {
     private func abrirHistorialDesdeNotificacion() {
         PushNotificationManager.shared.abrirHistorialPendiente = false
         showAperturaYTokens = false
-        path = NavigationPath()
-        path.append("Historial de accesos")
+        path = ["Historial de accesos"]
+    }
+
+    /// Si el módulo abierto (o alguno de la pila) perdió su permiso, vuelve al Home.
+    private func cerrarModulosSinPermiso() {
+        let ahora = authService.user?.permissions ?? []
+        if path.contains(where: { modulo in
+            guard let permiso = ModulesSection.permisoDeModulo[modulo] else { return false }
+            return !ahora.contains(permiso)
+        }) {
+            path = []
+        }
     }
 
     private func mostrarAperturaToast(_ mensaje: String) {
@@ -187,10 +202,7 @@ struct HomeContent: View {
                     .padding(.top, 15)
             }
 
-            ModulesSection(
-                permissions: authService.user?.permissions ?? [],
-                isSuperAdmin: authService.user?.is_super_admin ?? false
-            )
+            ModulesSection(permissions: authService.user?.permissions ?? [])
                 .padding(.horizontal, 16)
                 .padding(.top, 15)
                 .padding(.bottom, 24)
@@ -828,7 +840,24 @@ struct PanoramaContent: View {
 struct ModulesSection: View {
     @EnvironmentObject var authService: AuthService
     let permissions: [String]
-    let isSuperAdmin: Bool
+
+    /// Permiso requerido por módulo (los públicos no aparecen). Se usa para cerrar un
+    /// módulo abierto cuando `/v1/me` le quita el permiso al usuario.
+    static let permisoDeModulo: [String: String] = [
+        "Pagos": "pago.manage",
+        "Mensualidades": "pago.manage",
+        "Reportes": "reporte.view",
+        "Mapa Residencial": "reporte.mapa",
+        "Censo": "censo.manage",
+        "Cuentas Vinculadas": "cuentasv.manage",
+        "Mascotas": "mascotas.manage",
+        "Vehículos": "vehiculos.manage",
+        "Eventos": "evento.manage",
+        "Quejas": "queja.manage",
+        "Tarjetas de acceso": "tarjetas.manage",
+        "Claves de acceso": "acceso.manage",
+        "Historial de accesos": "acceso.history"
+    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
@@ -840,7 +869,6 @@ struct ModulesSection: View {
             ModuleSectionGroup(
                 title: "PAGOS Y FINANZAS",
                 permissions: permissions,
-                isSuperAdmin: isSuperAdmin,
                 modules: [
                     ("pago.manage", "Pagos", "creditcard.fill"),
                     ("pago.manage", "Mensualidades", "calendar"),
@@ -852,7 +880,6 @@ struct ModulesSection: View {
             ModuleSectionGroup(
                 title: "MI HOGAR",
                 permissions: permissions,
-                isSuperAdmin: isSuperAdmin,
                 modules: [
                     ("censo.manage", "Censo", "person.2.fill"),
                     ("cuentasv.manage", "Cuentas Vinculadas", "building.2.fill"),
@@ -865,7 +892,6 @@ struct ModulesSection: View {
             ModuleSectionGroup(
                 title: "COMUNIDAD",
                 permissions: permissions,
-                isSuperAdmin: isSuperAdmin,
                 modules: [
                     ("evento.manage", "Eventos", "calendar"),
                     ("queja.manage", "Quejas", "exclamationmark.bubble.fill"),
@@ -876,7 +902,6 @@ struct ModulesSection: View {
             ModuleSectionGroup(
                 title: "ACCESOS",
                 permissions: permissions,
-                isSuperAdmin: isSuperAdmin,
                 modules: [
                     ("tarjetas.manage", "Tarjetas de acceso", "wifi.router.fill"),
                     ("acceso.manage", "Claves de acceso", "key.fill"),
@@ -931,13 +956,12 @@ struct ModulesSection: View {
 struct ModuleSectionGroup: View {
     let title: String
     let permissions: [String]
-    let isSuperAdmin: Bool
     let modules: [(permission: String?, title: String, icon: String)]
 
     var visibleModules: [(String, String)] {
         modules.compactMap { module in
-            // Como en Android: el súper admin ve todos los módulos.
-            if isSuperAdmin || module.permission == nil || permissions.contains(module.permission!) {
+            // Solo cuenta `permissions`: el súper admin NO tiene bypass en la app móvil.
+            if module.permission == nil || permissions.contains(module.permission!) {
                 return (module.title, module.icon)
             }
             return nil
