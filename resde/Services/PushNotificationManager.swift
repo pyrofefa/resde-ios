@@ -7,8 +7,16 @@ import UIKit
 import UserNotifications
 
 extension Notification.Name {
-    /// Se publica cuando el usuario toca una notificación push (abre el Historial de accesos, como Android).
-    static let abrirHistorialAccesos = Notification.Name("abrirHistorialAccesos")
+    /// Se publica cuando el usuario toca una notificación push; el Home la enruta según `data.tipo`.
+    static let abrirNotificacion = Notification.Name("abrirNotificacion")
+    /// Llegó un push de tipo `aviso` con la app en primer plano (refresca el badge de Avisos).
+    static let avisoRecibido = Notification.Name("avisoRecibido")
+}
+
+/// Destino de una notificación tocada: `data.tipo` y, opcional, `data.ubicacion_id`.
+struct RutaNotificacion {
+    let tipo: String
+    let ubicacionId: String?
 }
 
 /// Pide permiso de notificaciones, registra el dispositivo en APNs y manda el token al backend
@@ -32,8 +40,9 @@ final class PushNotificationManager: NSObject, UNUserNotificationCenterDelegate 
 
     var hayTokenRegistrado: Bool { fcmTokenRegistrado != nil }
 
-    /// Hay una notificación tocada que aún no se mostró (app abierta en frío desde la notificación).
-    @MainActor var abrirHistorialPendiente = false
+    /// Notificación tocada que aún no se enrutó (app abierta en frío desde la notificación).
+    /// El Home la consume una sola vez, así no se reprocesa ni duplica pantallas.
+    @MainActor var rutaPendiente: RutaNotificacion?
 
     private override init() { super.init() }
 
@@ -187,6 +196,10 @@ final class PushNotificationManager: NSObject, UNUserNotificationCenterDelegate 
     ) async -> UNNotificationPresentationOptions {
         // Sin sesión o con push deshabilitado, la notificación se ignora.
         guard await MainActor.run(body: { self.habilitado }) else { return [] }
+        // Con la app abierta, un aviso nuevo refresca de inmediato el badge de Avisos.
+        if Self.datos(de: notification.request.content.userInfo).tipo == "aviso" {
+            await MainActor.run { NotificationCenter.default.post(name: .avisoRecibido, object: nil) }
+        }
         return [.banner, .list, .sound]
     }
 
@@ -195,11 +208,29 @@ final class PushNotificationManager: NSObject, UNUserNotificationCenterDelegate 
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
+        let datos = Self.datos(de: response.notification.request.content.userInfo)
+        guard !datos.tipo.isEmpty else { return }
+        // No se filtra por sesión aquí: en arranque en frío la sesión aún se está restaurando.
+        // El Home valida sesión, push_habilitado y permisos antes de abrir el módulo.
         await MainActor.run {
-            guard habilitado else { return }
-            abrirHistorialPendiente = true
-            NotificationCenter.default.post(name: .abrirHistorialAccesos, object: nil)
+            rutaPendiente = RutaNotificacion(tipo: datos.tipo, ubicacionId: datos.ubicacionId)
+            NotificationCenter.default.post(name: .abrirNotificacion, object: nil)
         }
+    }
+
+    /// Extrae `tipo` y `ubicacion_id` del payload (en la raíz o dentro de `data`; texto o número).
+    nonisolated static func datos(de userInfo: [AnyHashable: Any]) -> (tipo: String, ubicacionId: String?) {
+        func texto(_ valor: Any?) -> String? {
+            switch valor {
+            case let s as String: return s.isEmpty ? nil : s
+            case let n as NSNumber: return n.stringValue
+            default: return nil
+            }
+        }
+        let anidado = userInfo["data"] as? [AnyHashable: Any]
+        let tipo = texto(userInfo["tipo"]) ?? texto(anidado?["tipo"]) ?? ""
+        let ubicacion = texto(userInfo["ubicacion_id"]) ?? texto(anidado?["ubicacion_id"])
+        return (tipo, ubicacion)
     }
 }
 

@@ -68,13 +68,13 @@ struct HomeView: View {
                     .transition(.opacity)
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .abrirHistorialAccesos)) { _ in
-                abrirHistorialDesdeNotificacion()
+            .onReceive(NotificationCenter.default.publisher(for: .abrirNotificacion)) { _ in
+                procesarNotificacionPendiente()
             }
             .onAppear {
-                if PushNotificationManager.shared.abrirHistorialPendiente {
-                    abrirHistorialDesdeNotificacion()
-                }
+                // Arranque en frío desde una notificación: primero se enruta (puede cambiar
+                // la ubicación) y después se hace la carga inicial.
+                procesarNotificacionPendiente()
                 if !cargaInicialHecha, let ubicacionId = authService.ubicacionActualKey {
                     cargaInicialHecha = true
                     Task {
@@ -137,10 +137,45 @@ struct HomeView: View {
         }
     }
 
-    private func abrirHistorialDesdeNotificacion() {
-        PushNotificationManager.shared.abrirHistorialPendiente = false
+    /// Destino de cada `data.tipo` y permiso requerido (nil = público).
+    /// `aviso` se agrega cuando exista el módulo Avisos (H5).
+    private static let rutasNotificacion: [String: (modulo: String, permiso: String?)] = [
+        "pago_validado": ("Pagos", "pago.manage"),
+        "pago_cancelado": ("Pagos", "pago.manage"),
+        "pago_por_validar": ("Pagos", "pago.manage"),
+        "evento_cancelado": ("Eventos", "evento.manage"),
+        "queja_estatus": ("Quejas", "queja.manage"),
+        "nueva_queja": ("Quejas", "queja.manage"),
+        "reporte_publicado": ("Reportes", "reporte.view"),
+        "claves_dispositivos": ("Claves de acceso", "acceso.manage"),
+        "clave_acceso_usada": ("Historial de accesos", "acceso.history"),
+        "apertura_acceso": ("Historial de accesos", "acceso.history")
+    ]
+
+    /// Enruta la notificación tocada: cambia de ubicación si `ubicacion_id` es del usuario y abre
+    /// el módulo solo si tiene el permiso. Se consume una sola vez.
+    private func procesarNotificacionPendiente() {
+        guard let ruta = PushNotificationManager.shared.rutaPendiente else { return }
+        PushNotificationManager.shared.rutaPendiente = nil
+
+        // Sin sesión o con push deshabilitado, la notificación se ignora.
+        guard authService.isAuthenticated, authService.pushHabilitado else { return }
+
+        // La ubicación se cambia antes de abrir el módulo (el Home se recarga por su cuenta).
+        if let ubicacionId = ruta.ubicacionId, authService.user?.ubicaciones[ubicacionId] != nil {
+            authService.seleccionarUbicacion(ubicacionId)
+        }
+
         showAperturaYTokens = false
-        path = ["Historial de accesos"]
+        showPermisosActualizados = false
+
+        guard let destino = Self.rutasNotificacion[ruta.tipo],
+              destino.permiso.map({ authService.tienePermiso($0) }) ?? true else {
+            // Tipo desconocido o sin permiso: se queda en el Home, sin error.
+            path = []
+            return
+        }
+        path = [destino.modulo]
     }
 
     /// Si el módulo abierto (o alguno de la pila) perdió su permiso, vuelve al Home.
