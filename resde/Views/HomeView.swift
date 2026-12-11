@@ -16,6 +16,7 @@ struct HomeView: View {
     @State private var showConfirmarLogout = false
     @State private var showPermisosActualizados = false
     @State private var path: [String] = []
+    @State private var categoriaActiva: CategoriaHome = .inicio
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -32,16 +33,26 @@ struct HomeView: View {
                     )
 
                     ScrollView {
-                        HomeContent(showUbicacionMenu: $showUbicacionMenu)
+                        switch categoriaActiva {
+                        case .inicio:
+                            HomeContent(showUbicacionMenu: $showUbicacionMenu)
+                        default:
+                            CategoriaGridView(
+                                categoria: categoriaActiva,
+                                permissions: authService.user?.permissions ?? []
+                            )
+                        }
                     }
                     .refreshable {
                         // Revalida sesión y permisos (GET v1/me) sin mostrar la hoja de permisos.
                         await authService.validarSesionActiva(silencioso: true)
                         await authService.refrescarAvisosNoLeidos()
-                        if let ubicacionId = authService.ubicacionActualKey {
+                        if categoriaActiva == .inicio, let ubicacionId = authService.ubicacionActualKey {
                             await authService.loadCarouselDataInParallel(ubicacionId: ubicacionId)
                         }
                     }
+
+                    HomeTabBar(categorias: categoriasVisibles, seleccion: $categoriaActiva)
                 }
 
                 if showConfirmarLogout {
@@ -70,6 +81,13 @@ struct HomeView: View {
                     .allowsHitTesting(false)
                     .transition(.opacity)
                 }
+            }
+            .navigationDestination(for: String.self) { modulo in
+                ModuloDestinoView(nombre: modulo)
+            }
+            .onChange(of: categoriasVisibles) { _, visibles in
+                // Si la pestaña activa desaparece tras /v1/me, se regresa a Inicio.
+                if !visibles.contains(categoriaActiva) { categoriaActiva = .inicio }
             }
             .onReceive(NotificationCenter.default.publisher(for: .abrirNotificacion)) { _ in
                 procesarNotificacionPendiente()
@@ -151,6 +169,10 @@ struct HomeView: View {
         }
     }
 
+    private var categoriasVisibles: [CategoriaHome] {
+        CategoriaHome.visibles(authService.user?.permissions ?? [])
+    }
+
     /// Destino de cada `data.tipo` y permiso requerido (nil = público).
     private static let rutasNotificacion: [String: (modulo: String, permiso: String?)] = [
         "aviso": ("Avisos", nil),
@@ -196,7 +218,7 @@ struct HomeView: View {
     private func cerrarModulosSinPermiso() {
         let ahora = authService.user?.permissions ?? []
         if path.contains(where: { modulo in
-            guard let permiso = ModulesSection.permisoDeModulo[modulo] else { return false }
+            guard let permiso = ModulosHome.permisoDeModulo[modulo] else { return false }
             return !ahora.contains(permiso)
         }) {
             path = []
@@ -251,10 +273,17 @@ struct HomeContent: View {
                     .padding(.top, 15)
             }
 
-            ModulesSection(permissions: authService.user?.permissions ?? [])
-                .padding(.horizontal, 16)
-                .padding(.top, 15)
-                .padding(.bottom, 24)
+            if !authService.puedeVerResumen {
+                Text("Usa el menú inferior para acceder a tus módulos disponibles.")
+                    .font(.system(size: 15))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 32)
+            }
+
+            Color.clear.frame(height: 24)
         }
     }
 }
@@ -902,164 +931,6 @@ struct PanoramaContent: View {
         .padding(12)
         .background(Color.cardBackground)
         .cornerRadius(8)
-    }
-}
-
-// MARK: - ModulesSection
-struct ModulesSection: View {
-    @EnvironmentObject var authService: AuthService
-    let permissions: [String]
-
-    /// Permiso requerido por módulo (los públicos no aparecen). Se usa para cerrar un
-    /// módulo abierto cuando `/v1/me` le quita el permiso al usuario.
-    static let permisoDeModulo: [String: String] = [
-        "Pagos": "pago.manage",
-        "Mensualidades": "pago.manage",
-        "Reportes": "reporte.view",
-        "Mapa Residencial": "reporte.mapa",
-        "Censo": "censo.manage",
-        "Cuentas Vinculadas": "cuentasv.manage",
-        "Mascotas": "mascotas.manage",
-        "Vehículos": "vehiculos.manage",
-        "Eventos": "evento.manage",
-        "Quejas": "queja.manage",
-        "Tarjetas de acceso": "tarjetas.manage",
-        "Claves de acceso": "acceso.manage",
-        "Historial de accesos": "acceso.history"
-    ]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Text("MÓDULOS")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.secondary)
-                .textCase(.uppercase)
-
-            ModuleSectionGroup(
-                title: "PAGOS Y FINANZAS",
-                permissions: permissions,
-                modules: [
-                    ("pago.manage", "Pagos", "creditcard.fill"),
-                    ("pago.manage", "Mensualidades", "calendar"),
-                    ("reporte.view", "Reportes", "chart.bar.fill"),
-                    ("reporte.mapa", "Mapa Residencial", "map.fill")
-                ]
-            )
-
-            ModuleSectionGroup(
-                title: "MI HOGAR",
-                permissions: permissions,
-                modules: [
-                    ("censo.manage", "Censo", "person.2.fill"),
-                    ("cuentasv.manage", "Cuentas Vinculadas", "building.2.fill"),
-                    ("mascotas.manage", "Mascotas", "pawprint.fill"),
-                    (nil, "Identificar Mascota", "qrcode.viewfinder"),
-                    ("vehiculos.manage", "Vehículos", "car.fill")
-                ]
-            )
-
-            ModuleSectionGroup(
-                title: "COMUNIDAD",
-                permissions: permissions,
-                modules: [
-                    ("evento.manage", "Eventos", "calendar"),
-                    ("queja.manage", "Quejas", "exclamationmark.bubble.fill"),
-                    (nil, "Reglamentos", "book.closed.fill"),
-                    (nil, "Avisos", "bell.fill")
-                ]
-            )
-
-            ModuleSectionGroup(
-                title: "ACCESOS",
-                permissions: permissions,
-                modules: [
-                    ("tarjetas.manage", "Tarjetas de acceso", "wifi.router.fill"),
-                    ("acceso.manage", "Claves de acceso", "key.fill"),
-                    ("acceso.history", "Historial de accesos", "clock.arrow.circlepath")
-                ]
-            )
-        }
-        .navigationDestination(for: String.self) { moduleName in
-            getModuleView(for: moduleName)
-        }
-    }
-
-    @ViewBuilder
-    private func getModuleView(for title: String) -> some View {
-        switch title {
-        case "Pagos":
-            PagosView()
-        case "Mensualidades":
-            MensualidadesView()
-        case "Reportes":
-            ReportesView()
-        case "Mapa Residencial":
-            MapaResidencialView()
-        case "Censo":
-            CensoView()
-        case "Cuentas Vinculadas":
-            CuentasView()
-        case "Mascotas":
-            MascotasView()
-        case "Identificar Mascota":
-            EscanearMascotaView()
-        case "Vehículos":
-            VehiculosView()
-        case "Eventos":
-            EventosView()
-        case "Quejas":
-            QuejasView()
-        case "Tarjetas de acceso":
-            TarjetasView()
-        case "Claves de acceso":
-            ClavesAccesoView()
-        case "Historial de accesos":
-            HistorialAccesosView()
-        case "Reglamentos":
-            ReglamentosView()
-        case "Avisos":
-            AvisosView()
-        default:
-            PagosView()
-        }
-    }
-}
-
-struct ModuleSectionGroup: View {
-    let title: String
-    let permissions: [String]
-    let modules: [(permission: String?, title: String, icon: String)]
-
-    var visibleModules: [(String, String)] {
-        modules.compactMap { module in
-            // Solo cuenta `permissions`: el súper admin NO tiene bypass en la app móvil.
-            if module.permission == nil || permissions.contains(module.permission!) {
-                return (module.title, module.icon)
-            }
-            return nil
-        }
-    }
-
-    var body: some View {
-        if !visibleModules.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.blue)
-                    .textCase(.uppercase)
-
-                LazyVGrid(columns: [
-                    GridItem(.flexible(), spacing: 8),
-                    GridItem(.flexible(), spacing: 8)
-                ], spacing: 8) {
-                    ForEach(visibleModules, id: \.0) { module in
-                        NavigationLink(value: module.0) {
-                            ModuleCard(title: module.0, icon: module.1)
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
