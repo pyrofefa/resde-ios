@@ -16,6 +16,7 @@ struct HomeView: View {
     @State private var showConfirmarLogout = false
     @State private var showPermisosActualizados = false
     @State private var path: [String] = []
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -26,7 +27,8 @@ struct HomeView: View {
                 VStack(spacing: 0) {
                     HomeToolbar(
                         showAperturaYTokens: $showAperturaYTokens,
-                        showConfirmarLogout: $showConfirmarLogout
+                        showConfirmarLogout: $showConfirmarLogout,
+                        onAbrirAvisos: { path = ["Avisos"] }
                     )
 
                     ScrollView {
@@ -35,6 +37,7 @@ struct HomeView: View {
                     .refreshable {
                         // Revalida sesión y permisos (GET v1/me) sin mostrar la hoja de permisos.
                         await authService.validarSesionActiva(silencioso: true)
+                        await authService.refrescarAvisosNoLeidos()
                         if let ubicacionId = authService.ubicacionActualKey {
                             await authService.loadCarouselDataInParallel(ubicacionId: ubicacionId)
                         }
@@ -75,12 +78,23 @@ struct HomeView: View {
                 // Arranque en frío desde una notificación: primero se enruta (puede cambiar
                 // la ubicación) y después se hace la carga inicial.
                 procesarNotificacionPendiente()
+                Task { await authService.refrescarAvisosNoLeidos() }
                 if !cargaInicialHecha, let ubicacionId = authService.ubicacionActualKey {
                     cargaInicialHecha = true
                     Task {
                         await authService.loadCarouselDataInParallel(ubicacionId: ubicacionId)
                     }
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .avisoRecibido)) { _ in
+                Task { await authService.refrescarAvisosNoLeidos() }
+            }
+            .onChange(of: scenePhase) { _, fase in
+                if fase == .active { Task { await authService.refrescarAvisosNoLeidos() } }
+            }
+            .onChange(of: path) { anterior, nuevo in
+                // Al cerrar un módulo se actualiza el badge.
+                if nuevo.count < anterior.count { Task { await authService.refrescarAvisosNoLeidos() } }
             }
             .onChange(of: authService.ubicacionActualKey) { _, nueva in
                 if cargaInicialHecha, let ubicacionId = nueva {
@@ -138,8 +152,8 @@ struct HomeView: View {
     }
 
     /// Destino de cada `data.tipo` y permiso requerido (nil = público).
-    /// `aviso` se agrega cuando exista el módulo Avisos (H5).
     private static let rutasNotificacion: [String: (modulo: String, permiso: String?)] = [
+        "aviso": ("Avisos", nil),
         "pago_validado": ("Pagos", "pago.manage"),
         "pago_cancelado": ("Pagos", "pago.manage"),
         "pago_por_validar": ("Pagos", "pago.manage"),
@@ -250,6 +264,7 @@ struct HomeToolbar: View {
     @EnvironmentObject var authService: AuthService
     @Binding var showAperturaYTokens: Bool
     @Binding var showConfirmarLogout: Bool
+    let onAbrirAvisos: () -> Void
 
     var body: some View {
         HStack {
@@ -266,6 +281,25 @@ struct HomeToolbar: View {
             Spacer()
 
             HStack(spacing: 20) {
+                // Avisos: sin permiso especial; badge con el conteo de no leídos (tope 99+).
+                Button(action: onAbrirAvisos) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "bell.fill")
+                            .font(.system(size: 16))
+                            .foregroundColor(.white)
+                        if authService.avisosNoLeidos > 0 {
+                            Text(authService.avisosNoLeidos > 99 ? "99+" : "\(authService.avisosNoLeidos)")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 4)
+                                .frame(minWidth: 16, minHeight: 16)
+                                .background(Color.red)
+                                .clipShape(Capsule())
+                                .offset(x: 10, y: -8)
+                        }
+                    }
+                }
+
                 if authService.puedeAbrirPluma || authService.puedeGenerarCodigo {
                     Button(action: {
                         showAperturaYTokens = true
@@ -930,7 +964,8 @@ struct ModulesSection: View {
                 modules: [
                     ("evento.manage", "Eventos", "calendar"),
                     ("queja.manage", "Quejas", "exclamationmark.bubble.fill"),
-                    (nil, "Reglamentos", "book.closed.fill")
+                    (nil, "Reglamentos", "book.closed.fill"),
+                    (nil, "Avisos", "bell.fill")
                 ]
             )
 
@@ -982,6 +1017,8 @@ struct ModulesSection: View {
             HistorialAccesosView()
         case "Reglamentos":
             ReglamentosView()
+        case "Avisos":
+            AvisosView()
         default:
             PagosView()
         }

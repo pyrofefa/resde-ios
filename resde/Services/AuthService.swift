@@ -13,6 +13,9 @@ class AuthService: ObservableObject {
     @Published var errorMessage: String?
     @Published var isLoading = false
 
+    /// Avisos sin leer (badge de la campana del Home).
+    @Published var avisosNoLeidos = 0
+
     @Published var carouselData: CarouselData = CarouselData()
     @Published var isLoadingCarousel = false
 
@@ -192,7 +195,47 @@ class AuthService: ObservableObject {
         logout()
     }
 
+    /// GET v1/avisos/no-leidos: actualiza el contador del badge de avisos.
+    func refrescarAvisosNoLeidos() async {
+        guard isAuthenticated, let token = token,
+              let url = URL(string: "\(baseURL)/avisos/no-leidos") else { return }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            checkTokenInvalido(response, data: data)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) else { return }
+
+            func entero(_ valor: Any?) -> Int? {
+                switch valor {
+                case let n as NSNumber: return n.intValue
+                case let s as String: return Int(s)
+                default: return nil
+                }
+            }
+            // Tolerante con la forma de la respuesta: { no_leidos } o { data: { no_leidos } } o { data: N }.
+            var conteo: Int?
+            if let dict = json as? [String: Any] {
+                let claves = ["no_leidos", "total_no_leidos", "count", "total"]
+                conteo = claves.compactMap { entero(dict[$0]) }.first
+                if conteo == nil, let anidado = dict["data"] as? [String: Any] {
+                    conteo = claves.compactMap { entero(anidado[$0]) }.first
+                }
+                if conteo == nil { conteo = entero(dict["data"]) }
+            }
+            if let conteo {
+                await MainActor.run { self.avisosNoLeidos = max(0, conteo) }
+            }
+        } catch {
+            print("❌ Error al consultar avisos no leídos: \(error)")
+        }
+    }
+
     func logout() {
+        avisosNoLeidos = 0
         UserDefaults.standard.removeObject(forKey: PushNotificationManager.fcmTokenRegistradoKey)
         isAuthenticated = false
         user = nil
