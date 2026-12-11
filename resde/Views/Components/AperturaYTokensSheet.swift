@@ -319,7 +319,7 @@ private struct AbrirPlumaTabView: View {
         let params: [String: Any] = [
             "ubicacion_id": ubicacionId,
             "dispositivo": PushNotificationManager.modeloDispositivo(),
-            "ip": Conectividad.direccionIPLocal()
+            "ip_address": Conectividad.direccionIPLocal()
         ]
 
         do {

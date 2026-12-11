@@ -51,4 +51,15 @@ struct LoginRequest: Codable {
     let password: String
     /// Nivel de acceso: 2 = residente (igual que Android).
     var nivel: Int = 2
+
+    /// Cuerpo `application/x-www-form-urlencoded` (email, password, nivel), como Android.
+    var cuerpoFormulario: Data {
+        var permitidos = CharacterSet.alphanumerics
+        permitidos.insert(charactersIn: "-._~")
+        func codificar(_ valor: String) -> String {
+            valor.addingPercentEncoding(withAllowedCharacters: permitidos) ?? ""
+        }
+        let campos = [("email", email), ("password", password), ("nivel", String(nivel))]
+        return Data(campos.map { "\($0.0)=\(codificar($0.1))" }.joined(separator: "&").utf8)
+    }
 }

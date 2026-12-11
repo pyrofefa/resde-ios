@@ -119,12 +119,13 @@ class AuthService: ObservableObject {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         var responseData: Data?
 
         do {
-            request.httpBody = try JSONEncoder().encode(loginRequest)
+            request.httpBody = loginRequest.cuerpoFormulario
 
             let (data, response) = try await URLSession.shared.data(for: request)
             responseData = data
