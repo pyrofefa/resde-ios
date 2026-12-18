@@ -7,16 +7,20 @@ import SwiftUI
 
 struct HomeView: View {
     @EnvironmentObject var authService: AuthService
-    @State private var selectedUbicacion: String = ""
+    @State private var cargaInicialHecha = false
+    @State private var actualizacion: ActualizacionDisponible?
     @State private var showUbicacionMenu = false
     @State private var showAperturaYTokens = false
     @State private var showAperturaToast = false
     @State private var aperturaToastMensaje = ""
     @State private var showConfirmarLogout = false
     @State private var showPermisosActualizados = false
+    @State private var path: [String] = []
+    @State private var categoriaActiva: CategoriaHome = .inicio
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ZStack {
                 Color.appBackground
                     .ignoresSafeArea()
@@ -24,21 +28,31 @@ struct HomeView: View {
                 VStack(spacing: 0) {
                     HomeToolbar(
                         showAperturaYTokens: $showAperturaYTokens,
-                        showConfirmarLogout: $showConfirmarLogout
+                        showConfirmarLogout: $showConfirmarLogout,
+                        onAbrirAvisos: { path = ["Avisos"] }
                     )
 
                     ScrollView {
-                        HomeContent(
-                            selectedUbicacion: $selectedUbicacion,
-                            showUbicacionMenu: $showUbicacionMenu
-                        )
+                        switch categoriaActiva {
+                        case .inicio:
+                            HomeContent(showUbicacionMenu: $showUbicacionMenu)
+                        default:
+                            CategoriaGridView(
+                                categoria: categoriaActiva,
+                                permissions: authService.user?.permissions ?? []
+                            )
+                        }
                     }
                     .refreshable {
-                        if let ubicacionId = authService.user?.ubicaciones.first(where: { $0.value == selectedUbicacion })?.key
-                            ?? authService.user?.ubicaciones.first?.key {
+                        // Revalida sesión y permisos (GET v1/me) sin mostrar la hoja de permisos.
+                        await authService.validarSesionActiva(silencioso: true)
+                        await authService.refrescarAvisosNoLeidos()
+                        if categoriaActiva == .inicio, let ubicacionId = authService.ubicacionActualKey {
                             await authService.loadCarouselDataInParallel(ubicacionId: ubicacionId)
                         }
                     }
+
+                    HomeTabBar(categorias: categoriasVisibles, seleccion: $categoriaActiva)
                 }
 
                 if showConfirmarLogout {
@@ -46,21 +60,7 @@ struct HomeView: View {
                         onCancel: { showConfirmarLogout = false },
                         onConfirm: {
                             showConfirmarLogout = false
-                            authService.logout()
-                        }
-                    )
-                }
-
-                if showPermisosActualizados {
-                    PermisosActualizadosOverlay(
-                        onEntendido: {
-                            showPermisosActualizados = false
-                            if let ubicacionId = authService.user?.ubicaciones.first(where: { $0.value == selectedUbicacion })?.key
-                                ?? authService.user?.ubicaciones.first?.key {
-                                Task {
-                                    await authService.loadCarouselDataInParallel(ubicacionId: ubicacionId)
-                                }
-                            }
+                            Task { await authService.cerrarSesion() }
                         }
                     )
                 }
@@ -82,29 +82,86 @@ struct HomeView: View {
                     .transition(.opacity)
                 }
             }
-            .onAppear {
-                if selectedUbicacion.isEmpty, let ubicaciones = authService.user?.ubicaciones {
-                    if let firstLocation = ubicaciones.sorted(by: { $0.key < $1.key }).first {
-                        selectedUbicacion = firstLocation.value
-                        Task {
-                            await authService.loadCarouselDataInParallel(ubicacionId: firstLocation.key)
-                        }
-                    }
-                }
+            .navigationDestination(for: String.self) { modulo in
+                ModuloDestinoView(nombre: modulo)
             }
-            .onChange(of: selectedUbicacion) { oldValue, newValue in
-                if !newValue.isEmpty, let ubicacionId = authService.user?.ubicaciones.first(where: { $0.value == newValue })?.key {
+            .onChange(of: categoriasVisibles) { _, visibles in
+                // Si la pestaña activa desaparece tras /v1/me, se regresa a Inicio.
+                if !visibles.contains(categoriaActiva) { categoriaActiva = .inicio }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .abrirPlumaAtajo)) { _ in
+                procesarAtajoPluma()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .abrirNotificacion)) { _ in
+                procesarNotificacionPendiente()
+            }
+            .onAppear {
+                // Arranque en frío desde una notificación: primero se enruta (puede cambiar
+                // la ubicación) y después se hace la carga inicial.
+                procesarNotificacionPendiente()
+                procesarAtajoPluma()
+                Task { await authService.refrescarAvisosNoLeidos() }
+                if !cargaInicialHecha, let ubicacionId = authService.ubicacionActualKey {
+                    cargaInicialHecha = true
                     Task {
                         await authService.loadCarouselDataInParallel(ubicacionId: ubicacionId)
                     }
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .permisosActualizados)) { _ in
-                showPermisosActualizados = true
+            .onReceive(NotificationCenter.default.publisher(for: .avisoRecibido)) { _ in
+                Task { await authService.refrescarAvisosNoLeidos() }
+            }
+            .onChange(of: scenePhase) { _, fase in
+                if fase == .active { Task { await authService.refrescarAvisosNoLeidos() } }
+            }
+            .onChange(of: path) { anterior, nuevo in
+                // Al cerrar un módulo se actualiza el badge.
+                if nuevo.count < anterior.count { Task { await authService.refrescarAvisosNoLeidos() } }
+            }
+            .onChange(of: authService.ubicacionActualKey) { _, nueva in
+                if cargaInicialHecha, let ubicacionId = nueva {
+                    Task {
+                        await authService.loadCarouselDataInParallel(ubicacionId: ubicacionId)
+                    }
+                }
+            }
+            .task {
+                if let disponible = await UpdateChecker.buscarActualizacion() {
+                    actualizacion = disponible
+                }
+            }
+            .alert(
+                "Nueva versión disponible",
+                isPresented: Binding(
+                    get: { actualizacion != nil },
+                    set: { if !$0 { actualizacion = nil } }
+                ),
+                presenting: actualizacion
+            ) { disponible in
+                Button("Actualizar") { UIApplication.shared.open(disponible.url) }
+                Button("Más tarde", role: .cancel) {}
+            } message: { disponible in
+                Text("Hay una versión nueva (\(disponible.version)). Actualiza para tener las últimas mejoras y correcciones.")
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .permisosActualizados)) { notification in
+                cerrarModulosSinPermiso()
+                if notification.userInfo?["mostrarAviso"] as? Bool ?? true {
+                    showPermisosActualizados = true
+                }
+            }
+            .sheet(isPresented: $showPermisosActualizados, onDismiss: {
+                if let ubicacionId = authService.ubicacionActualKey {
+                    Task { await authService.loadCarouselDataInParallel(ubicacionId: ubicacionId) }
+                }
+            }) {
+                PermisosActualizadosSheet(onEntendido: { showPermisosActualizados = false })
+                    .presentationDetents([.fraction(0.35)])
+                    .presentationDragIndicator(.hidden)
+                    .interactiveDismissDisabled()
             }
             .sheet(isPresented: $showAperturaYTokens) {
                 AperturaYTokensSheet(
-                    ubicacionId: Int(authService.user?.ubicaciones.first?.key ?? ""),
+                    ubicacionId: authService.ubicacionActualId,
                     onAperturaResultado: { mensaje in
                         mostrarAperturaToast(mensaje)
                     }
@@ -113,6 +170,75 @@ struct HomeView: View {
                 .presentationDetents([.fraction(0.6), .large])
                 .presentationDragIndicator(.hidden)
             }
+        }
+    }
+
+    private var categoriasVisibles: [CategoriaHome] {
+        CategoriaHome.visibles(authService.user?.permissions ?? [])
+    }
+
+    /// Destino de cada `data.tipo` y permiso requerido (nil = público).
+    private static let rutasNotificacion: [String: (modulo: String, permiso: String?)] = [
+        "aviso": ("Avisos", nil),
+        "pago_validado": ("Pagos", "pago.manage"),
+        "pago_cancelado": ("Pagos", "pago.manage"),
+        "pago_por_validar": ("Pagos", "pago.manage"),
+        "evento_cancelado": ("Eventos", "evento.manage"),
+        "queja_estatus": ("Quejas", "queja.manage"),
+        "nueva_queja": ("Quejas", "queja.manage"),
+        "reporte_publicado": ("Reportes", "reporte.view"),
+        "claves_dispositivos": ("Claves de acceso", "acceso.manage"),
+        "clave_acceso_usada": ("Historial de accesos", "acceso.history"),
+        "apertura_acceso": ("Historial de accesos", "acceso.history")
+    ]
+
+    /// Enruta la notificación tocada: cambia de ubicación si `ubicacion_id` es del usuario y abre
+    /// el módulo solo si tiene el permiso. Se consume una sola vez.
+    private func procesarNotificacionPendiente() {
+        guard let ruta = PushNotificationManager.shared.rutaPendiente else { return }
+        PushNotificationManager.shared.rutaPendiente = nil
+
+        // Sin sesión o con push deshabilitado, la notificación se ignora.
+        guard authService.isAuthenticated, authService.pushHabilitado else { return }
+
+        // La ubicación se cambia antes de abrir el módulo (el Home se recarga por su cuenta).
+        if let ubicacionId = ruta.ubicacionId, authService.user?.ubicaciones[ubicacionId] != nil {
+            authService.seleccionarUbicacion(ubicacionId)
+        }
+
+        showAperturaYTokens = false
+        showPermisosActualizados = false
+
+        guard let destino = Self.rutasNotificacion[ruta.tipo],
+              destino.permiso.map({ authService.tienePermiso($0) }) ?? true else {
+            // Tipo desconocido o sin permiso: se queda en el Home, sin error.
+            path = []
+            return
+        }
+        path = [destino.modulo]
+    }
+
+    /// Quick Action tocado: abre la pluma de la ubicación elegida (o la activa) y muestra el resultado.
+    private func procesarAtajoPluma() {
+        guard AccesosDirectos.hayPendiente else { return }
+        let ubicacionId = AccesosDirectos.ubicacionPendiente
+        AccesosDirectos.hayPendiente = false
+        AccesosDirectos.ubicacionPendiente = nil
+        guard authService.isAuthenticated else { return }
+        Task {
+            let resultado = await AbrirPlumaService.abrir(ubicacionId: ubicacionId)
+            mostrarAperturaToast(resultado.mensaje)
+        }
+    }
+
+    /// Si el módulo abierto (o alguno de la pila) perdió su permiso, vuelve al Home.
+    private func cerrarModulosSinPermiso() {
+        let ahora = authService.user?.permissions ?? []
+        if path.contains(where: { modulo in
+            guard let permiso = ModulosHome.permisoDeModulo[modulo] else { return false }
+            return !ahora.contains(permiso)
+        }) {
+            path = []
         }
     }
 
@@ -133,7 +259,6 @@ struct HomeView: View {
 // MARK: - HomeContent
 struct HomeContent: View {
     @EnvironmentObject var authService: AuthService
-    @Binding var selectedUbicacion: String
     @Binding var showUbicacionMenu: Bool
 
     var body: some View {
@@ -142,28 +267,40 @@ struct HomeContent: View {
                 .padding(16)
 
             UbicacionCard(
-                selectedUbicacion: $selectedUbicacion,
+                selectedKey: Binding(
+                    get: { authService.ubicacionActualKey ?? "" },
+                    set: { authService.seleccionarUbicacion($0) }
+                ),
                 ubicaciones: authService.user?.ubicaciones ?? [:],
                 showMenu: $showUbicacionMenu
             )
             .padding(.horizontal, 16)
 
-            InfoCarousel()
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
+            if authService.puedeVerResumen {
+                InfoCarousel()
+                    .padding(.horizontal, 16)
+                    .padding(.top, 16)
 
-            ResumenSection()
-                .padding(.horizontal, 16)
-                .padding(.top, 15)
+                ResumenSection()
+                    .padding(.horizontal, 16)
+                    .padding(.top, 15)
 
-            PanoramaSection()
-                .padding(.horizontal, 16)
-                .padding(.top, 15)
+                PanoramaSection()
+                    .padding(.horizontal, 16)
+                    .padding(.top, 15)
+            }
 
-            ModulesSection(permissions: authService.user?.permissions ?? [])
-                .padding(.horizontal, 16)
-                .padding(.top, 15)
-                .padding(.bottom, 24)
+            if !authService.puedeVerResumen {
+                Text("Usa el menú inferior para acceder a tus módulos disponibles.")
+                    .font(.system(size: 15))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 32)
+            }
+
+            Color.clear.frame(height: 24)
         }
     }
 }
@@ -173,6 +310,7 @@ struct HomeToolbar: View {
     @EnvironmentObject var authService: AuthService
     @Binding var showAperturaYTokens: Bool
     @Binding var showConfirmarLogout: Bool
+    let onAbrirAvisos: () -> Void
 
     var body: some View {
         HStack {
@@ -189,12 +327,33 @@ struct HomeToolbar: View {
             Spacer()
 
             HStack(spacing: 20) {
-                Button(action: {
-                    showAperturaYTokens = true
-                }) {
-                    Image(systemName: "key.fill")
-                        .font(.system(size: 16))
-                        .foregroundColor(.white)
+                // Avisos: sin permiso especial; badge con el conteo de no leídos (tope 99+).
+                Button(action: onAbrirAvisos) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "bell.fill")
+                            .font(.system(size: 16))
+                            .foregroundColor(.white)
+                        if authService.avisosNoLeidos > 0 {
+                            Text(authService.avisosNoLeidos > 99 ? "99+" : "\(authService.avisosNoLeidos)")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 4)
+                                .frame(minWidth: 16, minHeight: 16)
+                                .background(Color.red)
+                                .clipShape(Capsule())
+                                .offset(x: 10, y: -8)
+                        }
+                    }
+                }
+
+                if authService.puedeAbrirPluma || authService.puedeGenerarCodigo {
+                    Button(action: {
+                        showAperturaYTokens = true
+                    }) {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 16))
+                            .foregroundColor(.white)
+                    }
                 }
 
                 Button(action: {
@@ -267,42 +426,47 @@ struct ConfirmarLogoutOverlay: View {
     }
 }
 
-struct PermisosActualizadosOverlay: View {
+struct PermisosActualizadosSheet: View {
     let onEntendido: () -> Void
 
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.5)
-                .ignoresSafeArea()
+        VStack(spacing: 16) {
+            Capsule()
+                .fill(Color.gray.opacity(0.4))
+                .frame(width: 40, height: 5)
+                .padding(.top, 8)
 
-            VStack(alignment: .leading, spacing: 16) {
-                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                    .font(.system(size: 36))
-                    .foregroundColor(.blue)
+            Spacer(minLength: 0)
 
-                Text("Permisos actualizados")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundColor(.primary)
+            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                .font(.system(size: 40))
+                .foregroundColor(.blue)
 
-                Text("Se han actualizado tus permisos y accesos en el sistema. Refrescando inicio...")
-                    .font(.system(size: 14))
-                    .foregroundColor(.secondary)
+            Text("Actualización de Permisos")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundColor(.primary)
 
-                HStack {
-                    Spacer()
-                    Button(action: onEntendido) {
-                        Text("Entendido")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.blue)
-                    }
-                }
+            Text("Se han actualizado tus permisos y accesos en el sistema. Refrescando inicio...")
+                .font(.system(size: 14))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+
+            Button(action: onEntendido) {
+                Text("Entendido")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(14)
+                    .background(Color(red: 0.0, green: 0.4, blue: 0.7))
+                    .cornerRadius(25)
             }
-            .padding(20)
-            .background(Color.cardBackground)
-            .cornerRadius(12)
-            .frame(maxWidth: 320)
-            .padding(.horizontal, 32)
+            .padding(.horizontal, 24)
+
+            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity)
+        .background(Color.appBackground)
     }
 }
 
@@ -324,10 +488,7 @@ struct HomeHeader: View {
                 }
 
                 Spacer()
-                Image("logoApp")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 50, height: 50)
+                ResidencialLogo(base64: user?.logo, size: 50)
             }
         }
     }
@@ -335,7 +496,7 @@ struct HomeHeader: View {
 
 // MARK: - UbicacionCard
 struct UbicacionCard: View {
-    @Binding var selectedUbicacion: String
+    @Binding var selectedKey: String
     let ubicaciones: [String: String]
     @Binding var showMenu: Bool
 
@@ -352,7 +513,7 @@ struct UbicacionCard: View {
                         .foregroundColor(.secondary)
                         .textCase(.uppercase)
 
-                    Text(selectedUbicacion)
+                    Text(ubicaciones[selectedKey] ?? "")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(.primary)
                 }
@@ -374,7 +535,7 @@ struct UbicacionCard: View {
 
             if showMenu {
                 UbicacionMenuContent(
-                    selectedUbicacion: $selectedUbicacion,
+                    selectedKey: $selectedKey,
                     ubicaciones: ubicaciones,
                     showMenu: $showMenu
                 )
@@ -387,7 +548,7 @@ struct UbicacionCard: View {
 }
 
 struct UbicacionMenuContent: View {
-    @Binding var selectedUbicacion: String
+    @Binding var selectedKey: String
     let ubicaciones: [String: String]
     @Binding var showMenu: Bool
 
@@ -397,10 +558,11 @@ struct UbicacionMenuContent: View {
         VStack(alignment: .leading, spacing: 0) {
             let sortedUbicaciones = Array(ubicaciones.sorted(by: { $0.key < $1.key }))
             ForEach(sortedUbicaciones.indices, id: \.self) { index in
+                let key = sortedUbicaciones[index].key
                 let value = sortedUbicaciones[index].value
 
                 Button(action: {
-                    selectedUbicacion = value
+                    selectedKey = key
                     withAnimation {
                         showMenu = false
                     }
@@ -412,7 +574,7 @@ struct UbicacionMenuContent: View {
 
                         Spacer()
 
-                        if selectedUbicacion == value {
+                        if selectedKey == key {
                             Image(systemName: "checkmark")
                                 .foregroundColor(.blue)
                         }
@@ -526,6 +688,14 @@ struct InfoCarousel: View {
     }
 
     var body: some View {
+        if authService.cargandoDatosHome {
+            SeccionCargando(logo: authService.user?.logo, height: 200)
+        } else {
+            contenido
+        }
+    }
+
+    private var contenido: some View {
         VStack(spacing: 12) {
             GeometryReader { geometry in
                 HStack(spacing: 16) {
@@ -618,7 +788,11 @@ struct ResumenSection: View {
                 .foregroundColor(.secondary)
                 .textCase(.uppercase)
 
-            ResumenCards(estadoAdeudos: authService.carouselData.estadoAdeudos)
+            if authService.cargandoDatosHome {
+                SeccionCargando(logo: authService.user?.logo, height: 150)
+            } else {
+                ResumenCards(estadoAdeudos: authService.carouselData.estadoAdeudos)
+            }
         }
     }
 }
@@ -716,10 +890,14 @@ struct PanoramaSection: View {
                 .foregroundColor(.secondary)
                 .textCase(.uppercase)
 
-            PanoramaContent(
-                mesesDetalle: authService.carouselData.estadoAdeudos?.data?.mesesDetalle ?? [],
-                cuotaSub: authService.carouselData.estadoAdeudos?.data?.cuotaSub
-            )
+            if authService.cargandoDatosHome {
+                SeccionCargando(logo: authService.user?.logo, height: 120)
+            } else {
+                PanoramaContent(
+                    mesesDetalle: authService.carouselData.estadoAdeudos?.data?.mesesDetalle ?? [],
+                    cuotaSub: authService.carouselData.estadoAdeudos?.data?.cuotaSub
+                )
+            }
         }
     }
 }
@@ -770,136 +948,6 @@ struct PanoramaContent: View {
         .padding(12)
         .background(Color.cardBackground)
         .cornerRadius(8)
-    }
-}
-
-// MARK: - ModulesSection
-struct ModulesSection: View {
-    @EnvironmentObject var authService: AuthService
-    let permissions: [String]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Text("MÓDULOS")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.secondary)
-                .textCase(.uppercase)
-
-            ModuleSectionGroup(
-                title: "PAGOS Y FINANZAS",
-                permissions: permissions,
-                modules: [
-                    ("pago.create", "Pagos", "creditcard.fill"),
-                    ("pago.create", "Mensualidades", "calendar"),
-                    ("reporte.view", "Reportes", "chart.bar.fill")
-                ]
-            )
-
-            ModuleSectionGroup(
-                title: "MI HOGAR",
-                permissions: permissions,
-                modules: [
-                    ("censo.manage", "Censo", "person.2.fill"),
-                    ("cuentasv.manage", "Cuentas Vinculadas", "building.2.fill"),
-                    ("mascotas.manage", "Mascotas", "pawprint.fill"),
-                    ("vehiculos.manage", "Vehículos", "car.fill")
-                ]
-            )
-
-            ModuleSectionGroup(
-                title: "COMUNIDAD",
-                permissions: permissions,
-                modules: [
-                    ("evento.manage", "Eventos", "calendar"),
-                    ("queja.manage", "Quejas", "exclamationmark.bubble.fill"),
-                    (nil, "Reglamentos", "book.closed.fill")
-                ]
-            )
-
-            ModuleSectionGroup(
-                title: "ACCESOS",
-                permissions: permissions,
-                modules: [
-                    ("tarjetas.manage", "Tarjetas de acceso", "wifi.router.fill"),
-                    (nil, "Claves de acceso", "key.fill"),
-                    (nil, "Historial de accesos", "clock.arrow.circlepath")
-                ]
-            )
-        }
-        .navigationDestination(for: String.self) { moduleName in
-            getModuleView(for: moduleName)
-        }
-    }
-
-    @ViewBuilder
-    private func getModuleView(for title: String) -> some View {
-        switch title {
-        case "Pagos":
-            PagosView()
-        case "Mensualidades":
-            MensualidadesView()
-        case "Reportes":
-            ReportesView()
-        case "Censo":
-            CensoView()
-        case "Cuentas Vinculadas":
-            CuentasView()
-        case "Mascotas":
-            MascotasView()
-        case "Vehículos":
-            VehiculosView()
-        case "Eventos":
-            EventosView()
-        case "Quejas":
-            QuejasView()
-        case "Tarjetas de acceso":
-            TarjetasView()
-        case "Claves de acceso":
-            ClavesAccesoView()
-        case "Historial de accesos":
-            HistorialAccesosView()
-        case "Reglamentos":
-            ReglamentosView()
-        default:
-            PagosView()
-        }
-    }
-}
-
-struct ModuleSectionGroup: View {
-    let title: String
-    let permissions: [String]
-    let modules: [(permission: String?, title: String, icon: String)]
-
-    var visibleModules: [(String, String)] {
-        modules.compactMap { module in
-            if module.permission == nil || permissions.contains(module.permission!) {
-                return (module.title, module.icon)
-            }
-            return nil
-        }
-    }
-
-    var body: some View {
-        if !visibleModules.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.blue)
-                    .textCase(.uppercase)
-
-                LazyVGrid(columns: [
-                    GridItem(.flexible(), spacing: 8),
-                    GridItem(.flexible(), spacing: 8)
-                ], spacing: 8) {
-                    ForEach(visibleModules, id: \.0) { module in
-                        NavigationLink(value: module.0) {
-                            ModuleCard(title: module.0, icon: module.1)
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

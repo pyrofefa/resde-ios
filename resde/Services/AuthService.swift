@@ -13,7 +13,54 @@ class AuthService: ObservableObject {
     @Published var errorMessage: String?
     @Published var isLoading = false
 
+    /// Avisos sin leer (badge de la campana del Home).
+    @Published var avisosNoLeidos = 0
+
     @Published var carouselData: CarouselData = CarouselData()
+    @Published var isLoadingCarousel = false
+
+    // MARK: - Ubicación seleccionada (compartida por toda la app, como en Android)
+
+    private static let ubicacionSeleccionadaDefaultsKey = "ubicacionSeleccionadaKey"
+    @Published private(set) var ubicacionSeleccionadaKey: String? =
+        UserDefaults.standard.string(forKey: "ubicacionSeleccionadaKey")
+
+    /// Ubicación activa: la elegida si sigue siendo válida; si no, la primera (ordenada por id).
+    var ubicacionActualKey: String? {
+        guard let ubicaciones = user?.ubicaciones, !ubicaciones.isEmpty else { return nil }
+        if let elegida = ubicacionSeleccionadaKey, ubicaciones[elegida] != nil { return elegida }
+        return ubicaciones.keys.sorted().first
+    }
+
+    var ubicacionActualId: Int? { ubicacionActualKey.flatMap { Int($0) } }
+
+    // MARK: - Permisos (estrictos: `is_super_admin` NO otorga bypass en la app móvil)
+
+    func tienePermiso(_ permiso: String) -> Bool {
+        user?.permissions.contains(permiso) ?? false
+    }
+
+    /// Push habilitado para el residencial (`push_habilitado` de login y /v1/me).
+    var pushHabilitado: Bool { user?.pushHabilitado ?? false }
+
+    var puedeAbrirPluma: Bool { tienePermiso("acceso.open") }
+    var puedeGenerarCodigo: Bool { tienePermiso("acceso.create") }
+    var puedeVerResumen: Bool { tienePermiso("reporte.resumen") }
+
+    var ubicacionActualNombre: String? {
+        ubicacionActualKey.flatMap { user?.ubicaciones[$0] }
+    }
+
+    func seleccionarUbicacion(_ key: String) {
+        guard user?.ubicaciones[key] != nil else { return }
+        ubicacionSeleccionadaKey = key
+        UserDefaults.standard.set(key, forKey: Self.ubicacionSeleccionadaDefaultsKey)
+    }
+
+    /// True solo en la primera carga (sin datos todavía), para mostrar el indicador con el logo.
+    var cargandoDatosHome: Bool {
+        isLoadingCarousel && carouselData.estadoAdeudos == nil
+    }
 
     private let baseURL = "https://resde.aseenti.com.mx/api/v1"
 
@@ -72,12 +119,13 @@ class AuthService: ObservableObject {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         var responseData: Data?
 
         do {
-            request.httpBody = try JSONEncoder().encode(loginRequest)
+            request.httpBody = loginRequest.cuerpoFormulario
 
             let (data, response) = try await URLSession.shared.data(for: request)
             responseData = data
@@ -104,22 +152,21 @@ class AuthService: ObservableObject {
                     UserDefaults.standard.set(try? JSONEncoder().encode(authResponse.data), forKey: "currentUser")
                 }
 
-            case 401:
-                await MainActor.run {
-                    self.errorMessage = "Email o contraseña incorrectos"
-                    self.isLoading = false
-                }
-
-            case 400:
-                let errorMessage = parseErrorResponse(data)
-                await MainActor.run {
-                    self.errorMessage = errorMessage
-                    self.isLoading = false
+                // Push: solo si el residencial lo habilita. Task independiente: no se cancela al salir del Login.
+                Task { @MainActor in
+                    if authResponse.data.pushHabilitado {
+                        await PushNotificationManager.shared.sincronizar(forzar: true)
+                    } else {
+                        PushNotificationManager.shared.olvidarTokenRegistrado()
+                    }
                 }
 
             default:
+                // `msj` o `message` del servidor; sin texto: "Credenciales incorrectas." (o error de servidor en 5xx).
+                let mensaje = mensajeDelServidor(data)
+                    ?? (httpResponse.statusCode >= 500 ? "Error del servidor. Intenta más tarde." : "Credenciales incorrectas.")
                 await MainActor.run {
-                    self.errorMessage = "Error del servidor. Intenta más tarde."
+                    self.errorMessage = mensaje
                     self.isLoading = false
                 }
             }
@@ -141,12 +188,63 @@ class AuthService: ObservableObject {
         }
     }
 
+    /// Cierre de sesión manual o forzado por el backend: primero da de baja el token push
+    /// (necesita el Bearer, con timeout corto) y después limpia la sesión.
+    @MainActor
+    func cerrarSesion() async {
+        await PushNotificationManager.shared.desactivarToken()
+        logout()
+    }
+
+    /// GET v1/avisos/no-leidos: actualiza el contador del badge de avisos.
+    func refrescarAvisosNoLeidos() async {
+        guard isAuthenticated, let token = token,
+              let url = URL(string: "\(baseURL)/avisos/no-leidos") else { return }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            checkTokenInvalido(response, data: data)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) else { return }
+
+            func entero(_ valor: Any?) -> Int? {
+                switch valor {
+                case let n as NSNumber: return n.intValue
+                case let s as String: return Int(s)
+                default: return nil
+                }
+            }
+            // Tolerante con la forma de la respuesta: { no_leidos } o { data: { no_leidos } } o { data: N }.
+            var conteo: Int?
+            if let dict = json as? [String: Any] {
+                let claves = ["no_leidos", "total_no_leidos", "count", "total"]
+                conteo = claves.compactMap { entero(dict[$0]) }.first
+                if conteo == nil, let anidado = dict["data"] as? [String: Any] {
+                    conteo = claves.compactMap { entero(anidado[$0]) }.first
+                }
+                if conteo == nil { conteo = entero(dict["data"]) }
+            }
+            if let conteo {
+                await MainActor.run { self.avisosNoLeidos = max(0, conteo) }
+            }
+        } catch {
+            print("❌ Error al consultar avisos no leídos: \(error)")
+        }
+    }
+
     func logout() {
+        avisosNoLeidos = 0
+        UserDefaults.standard.removeObject(forKey: PushNotificationManager.fcmTokenRegistradoKey)
         isAuthenticated = false
         user = nil
         token = nil
         errorMessage = nil
         deleteToken()
+        ubicacionSeleccionadaKey = nil
+        UserDefaults.standard.removeObject(forKey: Self.ubicacionSeleccionadaDefaultsKey)
         UserDefaults.standard.removeObject(forKey: "currentUser")
     }
 
@@ -174,6 +272,12 @@ class AuthService: ObservableObject {
     }
 
     func loadCarouselDataInParallel(ubicacionId: String) async {
+        // Sin permiso de resumen, Android no pide estos datos ni muestra los bloques.
+        guard puedeVerResumen else {
+            await MainActor.run { self.isLoadingCarousel = false }
+            return
+        }
+        await MainActor.run { self.isLoadingCarousel = true }
         async let estadoAdeudos = fetchCarouselData(endpoint: "ubicaciones/estado-adeudos", params: ["ubicacion_id": ubicacionId])
         async let censo = fetchCarouselData(endpoint: "ubicaciones/censo", params: ["ubicacion_id": ubicacionId])
         async let mascotas = fetchCarouselData(endpoint: "ubicaciones/mascotas", params: ["ubicacion_id": ubicacionId])
@@ -211,6 +315,7 @@ class AuthService: ObservableObject {
                 tarjetas: parseCarouselResponse(tarjetasData, type: TarjetasResponse.self),
                 eventos: parseCarouselResponse(eventosData, type: EventosResponse.self)
             )
+            self.isLoadingCarousel = false
         }
     }
 
@@ -235,7 +340,7 @@ class AuthService: ObservableObject {
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            checkTokenInvalido(response)
+            checkTokenInvalido(response, data: data)
             if let httpResponse = response as? HTTPURLResponse {
                 print("📊 Status code: \(httpResponse.statusCode)")
             }
@@ -249,7 +354,10 @@ class AuthService: ObservableObject {
     /// Revalida la sesión contra /api/v1/me: cierra sesión si el servidor la rechaza
     /// (usuario desactivado, residencial sin permiso, token inválido), y sincroniza
     /// permisos/roles/ubicaciones si cambiaron desde el último login.
-    func validarSesionActiva() async {
+    ///
+    /// - Parameter silencioso: true en el pull-to-refresh; aplica los cambios pero no
+    ///   muestra la hoja "Actualización de Permisos".
+    func validarSesionActiva(silencioso: Bool = false) async {
         guard isAuthenticated, let token = token, let url = URL(string: "\(baseURL)/me") else { return }
 
         var request = URLRequest(url: url)
@@ -261,10 +369,24 @@ class AuthService: ObservableObject {
             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
             let decoded = try? JSONDecoder().decode(MeResponse.self, from: data)
 
-            if statusCode == 401 || statusCode == 403 {
-                let mensaje = decoded?.message ?? "Tu sesión ha finalizado."
+            // 401: sesión expirada o iniciada en otro dispositivo.
+            if statusCode == 401 {
+                let mensaje = mensajeDelServidor(data) ?? mensajeSesionExpirada
                 await MainActor.run {
                     NotificationCenter.default.post(name: .tokenInvalido, object: nil, userInfo: ["mensaje": mensaje])
+                }
+                return
+            }
+
+            // 403 (rol_no_permitido / sin_permiso / desactivado) o success == false:
+            // el backend revocó el acceso a la app.
+            if statusCode == 403 || decoded?.success == false {
+                let mensaje = mensajeDelServidor(data) ?? "La residencial no tiene permiso de uso de la app."
+                await MainActor.run {
+                    NotificationCenter.default.post(
+                        name: .tokenInvalido, object: nil,
+                        userInfo: ["mensaje": mensaje, "revocado": true]
+                    )
                 }
                 return
             }
@@ -274,12 +396,28 @@ class AuthService: ObservableObject {
             let nuevosPermissions = userData.permissions ?? actual.permissions
             let nuevosRoles = userData.roles ?? actual.roles
             let nuevasUbicaciones = userData.ubicaciones ?? actual.ubicaciones
+            // Se conserva solo por compatibilidad JSON; no se usa para decidir permisos.
+            let nuevoSuperAdmin = userData.is_super_admin ?? actual.is_super_admin
+
+            let nuevoPush = userData.push_habilitado ?? actual.pushHabilitado
+            let pushAnterior = actual.pushHabilitado
 
             let huboCambios = Set(nuevosPermissions) != Set(actual.permissions)
                 || Set(nuevosRoles) != Set(actual.roles)
                 || nuevasUbicaciones != actual.ubicaciones
 
-            guard huboCambios else { return }
+            // Cambio de `push_habilitado`: se sincroniza en silencio (sin hoja de permisos).
+            if nuevoPush != pushAnterior {
+                var conPush = actual
+                conPush.push_habilitado = nuevoPush
+                await MainActor.run {
+                    self.user = conPush
+                    UserDefaults.standard.set(try? JSONEncoder().encode(conPush), forKey: "currentUser")
+                }
+            }
+            await sincronizarPush(nuevo: nuevoPush, anterior: pushAnterior)
+
+            guard huboCambios, let actual = self.user else { return }
 
             let actualizado = AuthData(
                 id: userData.id,
@@ -288,19 +426,34 @@ class AuthService: ObservableObject {
                 residencial_id: userData.residencial_id ?? actual.residencial_id,
                 residencial: userData.residencial ?? actual.residencial,
                 logo: userData.logo ?? actual.logo,
-                is_super_admin: userData.is_super_admin ?? actual.is_super_admin,
+                is_super_admin: nuevoSuperAdmin,
                 ubicaciones: nuevasUbicaciones,
                 roles: nuevosRoles,
-                permissions: nuevosPermissions
+                permissions: nuevosPermissions,
+                push_habilitado: nuevoPush
             )
 
             await MainActor.run {
                 self.user = actualizado
                 UserDefaults.standard.set(try? JSONEncoder().encode(actualizado), forKey: "currentUser")
-                NotificationCenter.default.post(name: .permisosActualizados, object: nil)
+                NotificationCenter.default.post(
+                    name: .permisosActualizados,
+                    object: nil,
+                    userInfo: ["mostrarAviso": !silencioso]
+                )
             }
         } catch {
             print("❌ Error validando sesión: \(error)")
+        }
+    }
+
+    /// Aplica a APNs/backend el estado de `push_habilitado` recibido en /v1/me.
+    private func sincronizarPush(nuevo: Bool, anterior: Bool) async {
+        if nuevo {
+            // false → true: pide permiso y fuerza el registro; si ya era true, solo registra si falta.
+            await PushNotificationManager.shared.sincronizar(forzar: !anterior)
+        } else if anterior || PushNotificationManager.shared.hayTokenRegistrado {
+            await PushNotificationManager.shared.desactivarToken()
         }
     }
 
@@ -308,24 +461,6 @@ class AuthService: ObservableObject {
         var components = URLComponents(string: "\(baseURL)/\(endpoint)")
         components?.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
         return components?.url
-    }
-
-    private func parseErrorResponse(_ data: Data) -> String {
-        if let errorResponse = try? JSONDecoder().decode(AuthResponse.self, from: data) {
-            return errorResponse.msj
-        }
-
-        if let errorDict = try? JSONDecoder().decode([String: String].self, from: data) {
-            return errorDict["msj"] ?? errorDict["message"] ?? "Datos inválidos"
-        }
-
-        if let errorString = try? JSONDecoder().decode([String: AnyCodable].self, from: data) {
-            if let message = errorString["msj"]?.value as? String {
-                return message
-            }
-        }
-
-        return "Datos inválidos"
     }
 }
 
@@ -349,6 +484,7 @@ struct MeResponseData: Codable {
     let ubicaciones: [String: String]?
     let roles: [String]?
     let permissions: [String]?
+    let push_habilitado: Bool?
 }
 
 struct MeResponse: Codable {
@@ -361,7 +497,7 @@ struct MeResponse: Codable {
 
 /// Revisa la respuesta de una llamada a la API; si es 401, notifica para que la sesión se cierre.
 /// Debe llamarse justo después de cada `URLSession.shared.data(for:)` que use el Bearer token.
-func checkTokenInvalido(_ response: URLResponse?) {
+func checkTokenInvalido(_ response: URLResponse?, data: Data? = nil) {
     guard let httpResponse = response as? HTTPURLResponse else { return }
 
     // Algunos endpoints responden 401/419 en JSON; otros, cuando el token es
@@ -370,12 +506,53 @@ func checkTokenInvalido(_ response: URLResponse?) {
     let redirigioALogin = httpResponse.url?.path.contains("/login") == true
     let statusInvalido = httpResponse.statusCode == 401 || httpResponse.statusCode == 419
 
+    // 403 del middleware `app.mobile`: el backend revocó el acceso a la app
+    // (rol no permitido, sin permiso o usuario desactivado). Cierra sesión con su mensaje.
+    // Otros 403 (permiso de módulo o ubicación) NO cierran sesión: los muestra cada pantalla.
+    if httpResponse.statusCode == 403, let statusRevocado = statusDeSesionRevocada(data) {
+        print("🔒 Acceso revocado (\(statusRevocado)) — cerrando sesión")
+        let mensaje = mensajeDelServidor(data) ?? "No cuentas con permisos para acceder a la aplicación."
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(
+                name: .tokenInvalido, object: nil,
+                userInfo: ["mensaje": mensaje, "revocado": true]
+            )
+        }
+        return
+    }
+
     if statusInvalido || redirigioALogin {
         print("🔒 Token inválido/expirado (\(httpResponse.statusCode)\(redirigioALogin ? ", redirigido a /login" : "")) — cerrando sesión")
+        // Mensaje del servidor (`message` o `msj`); si no hay, el texto oficial de sesión expirada.
+        let mensaje = (statusInvalido ? mensajeDelServidor(data) : nil)
+            ?? mensajeSesionExpirada
         DispatchQueue.main.async {
-            NotificationCenter.default.post(name: .tokenInvalido, object: nil)
+            NotificationCenter.default.post(name: .tokenInvalido, object: nil, userInfo: ["mensaje": mensaje])
         }
     }
+}
+
+let mensajeSesionExpirada = "Su sesión ha expirado o fue iniciada en otro dispositivo."
+
+/// `status` del cuerpo cuando el backend revoca el acceso a la app; nil si no es uno de ellos.
+func statusDeSesionRevocada(_ data: Data?) -> String? {
+    guard let data,
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let status = json["status"] as? String,
+          ["rol_no_permitido", "sin_permiso", "desactivado"].contains(status) else { return nil }
+    return status
+}
+
+/// Extrae `msj` o `message` de un cuerpo JSON de error (nil si no hay texto útil).
+func mensajeDelServidor(_ data: Data?) -> String? {
+    guard let data,
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    for clave in ["message", "msj"] {
+        if let texto = (json[clave] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !texto.isEmpty {
+            return texto
+        }
+    }
+    return nil
 }
 
 private enum AnyCodable: Codable {
